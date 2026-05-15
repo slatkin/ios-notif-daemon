@@ -2,6 +2,8 @@
 
 Forwards iPhone notifications to Linux desktops over Bluetooth.
 
+> The ANCS Bluetooth handling in this project is based on [impiaaa/ios-notif-forward](https://github.com/impiaaa/ios-notif-forward). This repo diverged significantly (daemon/client architecture, mDNS discovery, JSON event stream, no UI) so it lives as its own project rather than a fork, but the original did the hard work of figuring out ANCS on Linux.
+
 A daemon running on a server in Bluetooth range of your phone receives notifications via [ANCS](https://developer.apple.com/library/archive/documentation/CoreBluetooth/Reference/AppleNotificationCenterServiceSpecification/Introduction/Introduction.html) and pushes them over the LAN to any number of subscribed desktop clients, which display them with `notify-send`.
 
 ## Architecture
