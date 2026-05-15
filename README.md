@@ -1,45 +1,49 @@
-# ios-notif-forward
+# ios-notif-daemon
 
-Forward iPhone notifications to Linux desktops over Bluetooth using [ANCS](https://developer.apple.com/library/archive/documentation/CoreBluetooth/Reference/AppleNotificationCenterServiceSpecification/Introduction/Introduction.html).
+Forwards iPhone notifications to Linux desktops over Bluetooth.
 
-Designed for a home server setup: a always-on machine in Bluetooth range of your phone runs the daemon, and any number of desktop machines on the LAN subscribe to it and display notifications locally via `notify-send`.
+A daemon running on a server in Bluetooth range of your phone receives notifications via [ANCS](https://developer.apple.com/library/archive/documentation/CoreBluetooth/Reference/AppleNotificationCenterServiceSpecification/Introduction/Introduction.html) and pushes them over the LAN to any number of subscribed desktop clients, which display them with `notify-send`.
+
+## Architecture
 
 ```
 iPhone
-  │ Bluetooth LE (ANCS)
+  │ Bluetooth LE / ANCS
   ▼
-iosd (server)  ──── LAN (mDNS + TCP) ────▶  ios-client → notify-send
-                                        ────▶  ios-client → notify-send
+iosd          advertises via mDNS (_ios-notif._tcp)
+  │ TCP / JSON
+  ├──▶ ios-client  →  notify-send
+  └──▶ ios-client  →  notify-send
 ```
 
-Forked from [impiaaa/ios-notif-forward](https://github.com/impiaaa/ios-notif-forward).
+**`iosd`** — runs on a server that stays in Bluetooth range of the phone. Connects to the paired iPhone, subscribes to its Apple Notification Center Service, and pushes notification events as newline-delimited JSON to all connected clients. Advertises itself on the LAN via mDNS so clients find it automatically.
 
-## How it works
+**`ios-client`** — runs on each desktop. Discovers `iosd` via mDNS, connects over TCP, and calls `notify-send` for each incoming notification. Reconnects automatically if the daemon restarts or the network drops.
 
-- `iosd` connects to a paired iPhone via Bluetooth LE and subscribes to its Apple Notification Center Service (ANCS). It listens on a random TCP port and advertises that port via mDNS as `_ios-notif._tcp`.
-- `ios-client` browses mDNS to find `iosd` automatically, connects, and calls `notify-send` for each incoming notification. It reconnects automatically if the connection drops.
-- Notifications are pushed as newline-delimited JSON, e.g. `{"event":"added","uid":12345,"title":"Messages","body":"Hey"}`.
+## Requirements
 
-## Dependencies
+- Linux
+- Bluetooth LE adapter on the server
+- `notify-send` on each client machine (`libnotify`)
+- Your user in the `bluetooth` group on the server
 
-### Arch Linux
+### Build dependencies
 
+**Arch:**
 ```sh
 sudo pacman -S rust dbus
 ```
 
-### Debian/Ubuntu
-
+**Debian/Ubuntu:**
 ```sh
 sudo apt install cargo libdbus-1-dev pkg-config
 ```
 
-`notify-send` is required on any machine running `ios-client` (`libnotify` on most distros).
-
 ## Pairing
 
-Your server must be paired with the iPhone before running `iosd`. Initiate from the phone for best results:
+The server must be paired with the iPhone before `iosd` will work. Initiate from the phone side — it's more reliable for ANCS.
 
+On the server:
 ```sh
 bluetoothctl
 power on
@@ -47,15 +51,14 @@ agent on
 discoverable on
 ```
 
-Then on the iPhone go to **Settings → Bluetooth** and tap your server in the list. Confirm the PIN on both sides, then in `bluetoothctl`:
-
+On the iPhone, go to **Settings → Bluetooth** and tap your server in the device list. Confirm the pairing PIN on both sides, then back in `bluetoothctl`:
 ```sh
 trust AA:BB:CC:DD:EE:FF
 ```
 
-Future connections happen automatically when the phone is in range.
+The phone will reconnect automatically when in range from then on.
 
-The first time `iosd` connects, iOS will prompt you to allow the computer to receive notifications — tap **Allow**.
+The first time `iosd` connects, iOS will ask whether to allow the computer to receive notifications — tap **Allow**.
 
 ## Building
 
@@ -66,53 +69,51 @@ cargo build --release
 ## Installing
 
 ```sh
-make install   # builds release binaries, installs iosd as a system service and ios-client as a user service
-make enable    # starts and enables both services
+make install   # build release, install binaries and systemd units
+make enable    # start and enable both services
 ```
 
-`install-daemon` writes to `/etc/systemd/system/` and needs sudo (the Makefile handles this). `install-client` installs to `~/.config/systemd/user/` without sudo.
+`install-daemon` installs `iosd` as a system service (requires sudo, handled by the Makefile) and sets it to run as the user who ran `make`. `install-client` installs `ios-client` as a systemd user service under `~/.config/systemd/user/`.
 
-To install only one half:
-
+Install only one half if needed:
 ```sh
 make install-daemon   # server only
-make install-client   # desktop only
+make install-client   # this desktop only
 ```
 
-To uninstall:
-
 ```sh
-make uninstall
+make uninstall        # remove everything
 ```
 
 ## Running manually
 
-**Server:**
+Server:
 ```sh
 cargo run --bin iosd
-# if you have multiple Bluetooth adapters:
-cargo run --bin iosd -- --adapter hci0
 ```
 
-**Client (any machine on the LAN):**
+Client (any machine on the LAN):
 ```sh
 cargo run --bin ios-client
 ```
 
-## Bluetooth adapter selection
+## Multiple Bluetooth adapters
 
-If your server has multiple Bluetooth adapters, specify which one to use:
-
+If the server has more than one adapter, specify which to use:
 ```sh
 iosd --adapter hci0
 ```
 
-The name is matched as a prefix against the adapter info string. With one adapter, the flag can be omitted.
+The name matches as a prefix against the adapter info string. To make it permanent, edit `ExecStart` in `/etc/systemd/system/iosd.service` after installing.
 
-To make this permanent, edit the `ExecStart` line in `/etc/systemd/system/iosd.service` after installing.
+## Wire format
 
-## Notes
+Clients receive newline-delimited JSON:
 
-- `iosd` runs as your user (set at `make install` time) so it inherits bluetooth group membership. If it fails to open the adapter, check that your user is in the `bluetooth` group: `sudo usermod -aG bluetooth $USER` then re-login.
-- `ios-client` is a systemd user service tied to `graphical-session.target`, so it starts with your desktop session and stops when you log out.
-- Notification dismissal (closing a desktop notification when you dismiss it on the phone) is not yet implemented.
+```json
+{"event":"added","uid":12345,"title":"Messages","body":"Hey","category":"social"}
+{"event":"modified","uid":12345,"title":"Messages","body":"Hey, you there?"}
+{"event":"removed","uid":12345}
+```
+
+`silent` and `important` boolean fields are included when true. `category` maps to ANCS category names (`incoming-call`, `email`, `social`, etc.) and is omitted when the category is unset.
