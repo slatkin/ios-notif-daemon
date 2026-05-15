@@ -22,7 +22,7 @@ iosd          advertises via mDNS (_ios-notif._tcp)
 
 **`iosd`** — runs on a server that stays in Bluetooth range of the phone. Connects to the paired iPhone, subscribes to its Apple Notification Center Service, and pushes notification events as newline-delimited JSON to all connected clients. Advertises itself on the LAN via mDNS so clients find it automatically.
 
-**`ios-client`** — runs on each desktop. Discovers `iosd` via mDNS, connects over TCP, and calls `notify-send` for each incoming notification. Reconnects automatically if the daemon restarts or the network drops.
+**`ios-client`** — runs on each desktop. Discovers `iosd` via mDNS, connects over TCP, and calls `notify-send` for each incoming notification. Reconnects automatically if the daemon restarts or the network drops. The originating app name (e.g. "Messages", "Instagram") is shown as the notification source.
 
 ## Requirements
 
@@ -77,8 +77,6 @@ make install   # build release, install binaries and systemd units
 make enable    # start and enable both services
 ```
 
-`install-daemon` installs `iosd` as a system service (requires sudo, handled by the Makefile) and sets it to run as the user who ran `make`. `install-client` installs `ios-client` as a systemd user service under `~/.config/systemd/user/`.
-
 Install only one half if needed:
 ```sh
 make install-daemon   # server only
@@ -88,6 +86,23 @@ make install-client   # this desktop only
 ```sh
 make uninstall        # remove everything
 ```
+
+### dist
+
+```sh
+make dist
+scp -r dist/ user@server:ios-notif-forward/
+ssh user@server 'sudo ./ios-notif-forward/install.sh'
+```
+
+`make dist` produces a `dist/` directory with stripped binaries, systemd unit files, and an `install.sh` script. By default `install.sh` installs only the daemon. To install the client on a desktop instead:
+
+```sh
+./install.sh client   # installs ios-client as a user service
+./install.sh all      # installs both
+```
+
+`install.sh` substitutes your username into the service file at install time.
 
 ## Running manually
 
@@ -110,14 +125,30 @@ iosd --adapter hci0
 
 The name matches as a prefix against the adapter info string. To make it permanent, edit `ExecStart` in `/etc/systemd/system/iosd.service` after installing.
 
+## Filtering notifications
+
+To suppress notifications from specific apps, create `~/.config/ios-client/blacklist` on each client machine:
+
+```
+# one app display name per line, case-insensitive
+Mail
+News
+Duolingo
+```
+
+The list is read when the client connects. To reload it, restart the service:
+```sh
+systemctl --user restart ios-client
+```
+
 ## Wire format
 
 Clients receive newline-delimited JSON:
 
 ```json
-{"event":"added","uid":12345,"title":"Messages","body":"Hey","category":"social"}
-{"event":"modified","uid":12345,"title":"Messages","body":"Hey, you there?"}
+{"event":"added","uid":12345,"app":"Messages","title":"Alice","body":"Hey","category":"social"}
+{"event":"modified","uid":12345,"app":"Messages","title":"Alice","body":"Hey, you there?"}
 {"event":"removed","uid":12345}
 ```
 
-`silent` and `important` boolean fields are included when true. `category` maps to ANCS category names (`incoming-call`, `email`, `social`, etc.) and is omitted when the category is unset.
+`app` is the display name of the iOS app that sent the notification. `silent` and `important` boolean fields are included when true. `category` maps to ANCS category names (`incoming-call`, `email`, `social`, etc.) and is omitted when the category is unset.
