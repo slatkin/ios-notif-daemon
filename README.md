@@ -6,6 +6,8 @@ Forwards iPhone notifications to Linux desktops over Bluetooth.
 
 A daemon running on a server in Bluetooth range of your phone receives notifications via [ANCS](https://developer.apple.com/library/archive/documentation/CoreBluetooth/Reference/AppleNotificationCenterServiceSpecification/Introduction/Introduction.html) and pushes them over the LAN to any number of subscribed desktop clients, which display them with `notify-send`.
 
+This is rather a niche setup for my own uses: I have multiple computers, I don't carry my phone around me at home, and my laptops are often out of bluetooth range of the phone. This keeps me notified of calls/texts/etc no matter where I am working.
+
 ## Architecture
 
 ```
