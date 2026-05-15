@@ -1,0 +1,12 @@
+[Unit]
+Description=iOS notification client
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=/usr/local/bin/ios-client
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

@@ -1,39 +1,118 @@
-# <picture><source media="(prefers-color-scheme: dark)" srcset="icon-32-white.png"><source media="(prefers-color-scheme: light)" srcset="icon-32-black.png"><img alt="icon" src="icon-32-black.png"></picture> ios-notif-forward
+# ios-notif-forward
 
-Forward notifications from Apple mobile devices to your desktop over Bluetooth, with a simple desktop tray app.
+Forward iPhone notifications to Linux desktops over Bluetooth using [ANCS](https://developer.apple.com/library/archive/documentation/CoreBluetooth/Reference/AppleNotificationCenterServiceSpecification/Introduction/Introduction.html).
 
-<a target="_blank" rel="noopener noreferrer" href="https://user-images.githubusercontent.com/1307275/243147241-449e2fb0-d1ba-4705-9059-676939a14ec7.jpeg"><img src="https://user-images.githubusercontent.com/1307275/243147241-449e2fb0-d1ba-4705-9059-676939a14ec7.jpeg" alt="Screenshot of iOS notification" style="max-width: 100%; width: 515px"></a> ![Screenshot of Gnome notification](https://github.com/impiaaa/ios-notif-forward/assets/1307275/28c55151-f506-4105-80cb-6775455e87e3)
+Designed for a home server setup: a always-on machine in Bluetooth range of your phone runs the daemon, and any number of desktop machines on the LAN subscribe to it and display notifications locally via `notify-send`.
 
-**[Download Here](https://github.com/impiaaa/ios-notif-forward/releases/latest)**
+```
+iPhone
+  │ Bluetooth LE (ANCS)
+  ▼
+iosd (server)  ──── LAN (mDNS + TCP) ────▶  ios-client → notify-send
+                                        ────▶  ios-client → notify-send
+```
 
-## Additional Dependencies for Linux/Other Unix
+Forked from [impiaaa/ios-notif-forward](https://github.com/impiaaa/ios-notif-forward).
 
-### Arch Linux/Manjaro
+## How it works
 
-`sudo pacman -S gtk3 xdotool libappindicator-gtk3 # or libayatana-appindicator`
+- `iosd` connects to a paired iPhone via Bluetooth LE and subscribes to its Apple Notification Center Service (ANCS). It listens on a random TCP port and advertises that port via mDNS as `_ios-notif._tcp`.
+- `ios-client` browses mDNS to find `iosd` automatically, connects, and calls `notify-send` for each incoming notification. It reconnects automatically if the connection drops.
+- Notifications are pushed as newline-delimited JSON, e.g. `{"event":"added","uid":12345,"title":"Messages","body":"Hey"}`.
+
+## Dependencies
+
+### Arch Linux
+
+```sh
+sudo pacman -S rust dbus
+```
 
 ### Debian/Ubuntu
 
-`sudo apt install libgtk-3 libxdo libayatana-appindicator3 # or libappindicator3`
+```sh
+sudo apt install cargo libdbus-1-dev pkg-config
+```
 
-## Installation
+`notify-send` is required on any machine running `ios-client` (`libnotify` on most distros).
 
-The app should run fine from wherever. However, on Linux or other Unix, I recommend installing the package files, e.g. with `sudo cp -r bin share /usr/local/`. On any system, I recommend setting the app to automatically run on desktop user login.
+## Pairing
 
-## Running
+Your server must be paired with the iPhone before running `iosd`. Initiate from the phone for best results:
 
-This requires a computer with Bluetooth LE capability.
+```sh
+bluetoothctl
+power on
+agent on
+discoverable on
+```
 
-1. Pair your device over Bluetooth as normal for your system.
-2. The app will automatically start receiving notifications from any compatible device that connects to the computer.
-3. You will need to grant permission from your device for your computer to receive system notifications the first time you use the app.
-4. To close the app and stop receiving notifications, choose "Quit" from the app's tray menu.
+Then on the iPhone go to **Settings → Bluetooth** and tap your server in the list. Confirm the PIN on both sides, then in `bluetoothctl`:
 
-I've had the best luck when initiating the connection from the device rather than from the computer. I haven't been able to succesfully test on Windows or Mac.
+```sh
+trust AA:BB:CC:DD:EE:FF
+```
 
-## Compile from Source
+Future connections happen automatically when the phone is in range.
 
-1. Clone the repository.
-2. Install the "rust" package from your system's package manager.
-3. Install the development packages for the dependencies if necessary.
-4. Run `cargo run` to run a debug build. Run `cd src/package` and then `cargo run` to generate a release package.
+The first time `iosd` connects, iOS will prompt you to allow the computer to receive notifications — tap **Allow**.
+
+## Building
+
+```sh
+cargo build --release
+```
+
+## Installing
+
+```sh
+make install   # builds release binaries, installs iosd as a system service and ios-client as a user service
+make enable    # starts and enables both services
+```
+
+`install-daemon` writes to `/etc/systemd/system/` and needs sudo (the Makefile handles this). `install-client` installs to `~/.config/systemd/user/` without sudo.
+
+To install only one half:
+
+```sh
+make install-daemon   # server only
+make install-client   # desktop only
+```
+
+To uninstall:
+
+```sh
+make uninstall
+```
+
+## Running manually
+
+**Server:**
+```sh
+cargo run --bin iosd
+# if you have multiple Bluetooth adapters:
+cargo run --bin iosd -- --adapter hci0
+```
+
+**Client (any machine on the LAN):**
+```sh
+cargo run --bin ios-client
+```
+
+## Bluetooth adapter selection
+
+If your server has multiple Bluetooth adapters, specify which one to use:
+
+```sh
+iosd --adapter hci0
+```
+
+The name is matched as a prefix against the adapter info string. With one adapter, the flag can be omitted.
+
+To make this permanent, edit the `ExecStart` line in `/etc/systemd/system/iosd.service` after installing.
+
+## Notes
+
+- `iosd` runs as your user (set at `make install` time) so it inherits bluetooth group membership. If it fails to open the adapter, check that your user is in the `bluetooth` group: `sudo usermod -aG bluetooth $USER` then re-login.
+- `ios-client` is a systemd user service tied to `graphical-session.target`, so it starts with your desktop session and stops when you log out.
+- Notification dismissal (closing a desktop notification when you dismiss it on the phone) is not yet implemented.

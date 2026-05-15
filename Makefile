@@ -1,0 +1,37 @@
+PREFIX  ?= /usr/local
+BINDIR   = $(PREFIX)/bin
+SYSUNIT  = /etc/systemd/system
+USRUNIT  = $(HOME)/.config/systemd/user
+RUNAS   := $(shell whoami)
+
+.PHONY: build install-daemon install-client install enable uninstall
+
+build:
+	cargo build --release
+
+install-daemon: build
+	sudo install -Dm755 target/release/iosd $(BINDIR)/iosd
+	sed 's/RUNAS/$(RUNAS)/' iosd.service \
+		| sudo tee $(SYSUNIT)/iosd.service > /dev/null
+	sudo chmod 644 $(SYSUNIT)/iosd.service
+	sudo systemctl daemon-reload
+
+install-client: build
+	install -Dm755 target/release/ios-client $(BINDIR)/ios-client
+	mkdir -p $(USRUNIT)
+	install -Dm644 ios-client.service $(USRUNIT)/ios-client.service
+	systemctl --user daemon-reload
+
+install: install-daemon install-client
+
+enable:
+	sudo systemctl enable --now iosd
+	systemctl --user enable --now ios-client
+
+uninstall:
+	-sudo systemctl disable --now iosd
+	-systemctl --user disable --now ios-client
+	sudo rm -f $(BINDIR)/iosd $(SYSUNIT)/iosd.service
+	rm -f $(BINDIR)/ios-client $(USRUNIT)/ios-client.service
+	sudo systemctl daemon-reload
+	systemctl --user daemon-reload
