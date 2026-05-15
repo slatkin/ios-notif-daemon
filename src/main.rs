@@ -1,4 +1,5 @@
 use ancs::attributes::category::CategoryID;
+use ancs::attributes::app::AppAttributeID;
 use ancs::attributes::command::CommandID;
 use ancs::attributes::event::{EventFlag, EventID};
 use ancs::attributes::notification::NotificationAttributeID;
@@ -6,7 +7,7 @@ use ancs::attributes::NotificationAttribute;
 use ancs::characteristics::control_point::*;
 use ancs::characteristics::data_source::*;
 use ancs::characteristics::notification_source::Notification as GattNotification;
-use btleplug::api::{Central, CentralEvent, Characteristic, Manager as _, Peripheral as _, WriteType};
+use btleplug::api::{Central, CentralEvent, Characteristic, Manager as _, Peripheral as _, ScanFilter, WriteType};
 use btleplug::platform::{Manager, Peripheral};
 use futures::stream::StreamExt;
 use mdns_sd::{ServiceDaemon, ServiceInfo};
@@ -21,6 +22,8 @@ use tokio::sync::{broadcast, oneshot, watch};
 struct NotifEvent {
     event: &'static str,
     uid: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    app: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -56,6 +59,7 @@ fn category_str(cat: CategoryID) -> Option<&'static str> {
 
 #[derive(Default)]
 struct PendingNotif {
+    app_id: Option<String>,
     title: Option<String>,
     body: Option<String>,
 }
@@ -64,6 +68,8 @@ struct AppGlobals {
     peripheral: Peripheral,
     received_notifs: HashMap<u32, GattNotification>,
     pending_notifs: HashMap<u32, PendingNotif>,
+    waiting_for_app: HashMap<String, Vec<u32>>,
+    app_names: HashMap<String, String>,
     sent_notifs: HashMap<u32, PendingNotif>,
     ns_char: Characteristic,
     cp_char: Option<Characteristic>,
@@ -80,9 +86,13 @@ impl AppGlobals {
 
     fn make_event(&self, kind: &'static str, uid: u32, notif: &PendingNotif) -> NotifEvent {
         let recv = self.received_notifs.get(&uid);
+        let app = notif.app_id.as_deref()
+            .and_then(|id| self.app_names.get(id))
+            .cloned();
         NotifEvent {
             event: kind,
             uid,
+            app,
             title: notif.title.clone(),
             body: notif.body.clone(),
             category: recv.and_then(|r| category_str(r.category_id)),
@@ -97,6 +107,7 @@ async fn request_attributes(app: &mut AppGlobals, uid: u32) -> Result<(), btlepl
         command_id: CommandID::GetNotificationAttributes,
         notification_uid: uid,
         attribute_ids: vec![
+            (NotificationAttributeID::AppIdentifier, None),
             (NotificationAttributeID::Title, Some(u16::MAX)),
             (NotificationAttributeID::Message, Some(u16::MAX)),
         ],
@@ -107,9 +118,22 @@ async fn request_attributes(app: &mut AppGlobals, uid: u32) -> Result<(), btlepl
         .await
 }
 
+async fn request_app_attributes(app: &mut AppGlobals, app_id: &str) -> Result<(), btleplug::Error> {
+    let req = GetAppAttributesRequest {
+        command_id: CommandID::GetAppAttributes,
+        app_identifier: app_id.to_string(),
+        attribute_ids: vec![AppAttributeID::DisplayName],
+    };
+    let out: Vec<u8> = req.into();
+    app.peripheral
+        .write(app.cp_char.as_ref().unwrap(), &out, WriteType::WithResponse)
+        .await
+}
+
 fn apply_attributes(notif: &mut PendingNotif, attrs: &[NotificationAttribute]) {
     for attr in attrs {
         match attr.id {
+            NotificationAttributeID::AppIdentifier => notif.app_id = attr.value.clone(),
             NotificationAttributeID::Title => notif.title = attr.value.clone(),
             NotificationAttributeID::Message => notif.body = attr.value.clone(),
             _ => {}
@@ -118,24 +142,58 @@ fn apply_attributes(notif: &mut PendingNotif, attrs: &[NotificationAttribute]) {
 }
 
 async fn handle_ds(app: &mut AppGlobals, value: Vec<u8>) -> Result<(), btleplug::Error> {
-    let Some(cmd_byte) = value.first() else {
+    let Some(&cmd_byte) = value.first() else {
         return Ok(());
     };
-    if let Ok(CommandID::GetNotificationAttributes) = CommandID::try_from(*cmd_byte) {
-        if let Ok((_, resp)) = GetNotificationAttributesResponse::parse(&value) {
-            let uid = resp.notification_uid;
-            if let Some(pending) = app.pending_notifs.get_mut(&uid) {
-                apply_attributes(pending, &resp.attribute_list);
-                let event = app.make_event("added", uid, app.pending_notifs.get(&uid).unwrap());
-                app.broadcast(event);
-                let sent = app.pending_notifs.remove(&uid).unwrap();
-                app.sent_notifs.insert(uid, sent);
-            } else if let Some(sent) = app.sent_notifs.get_mut(&uid) {
-                apply_attributes(sent, &resp.attribute_list);
-                let event = app.make_event("modified", uid, app.sent_notifs.get(&uid).unwrap());
-                app.broadcast(event);
+    match CommandID::try_from(cmd_byte) {
+        Ok(CommandID::GetNotificationAttributes) => {
+            if let Ok((_, resp)) = GetNotificationAttributesResponse::parse(&value) {
+                let uid = resp.notification_uid;
+                if let Some(pending) = app.pending_notifs.get_mut(&uid) {
+                    apply_attributes(pending, &resp.attribute_list);
+                    let app_id = pending.app_id.clone();
+                    let name_known = app_id.as_deref()
+                        .map(|id| app.app_names.contains_key(id))
+                        .unwrap_or(true);
+                    if name_known {
+                        let event = app.make_event("added", uid, app.pending_notifs.get(&uid).unwrap());
+                        app.broadcast(event);
+                        let sent = app.pending_notifs.remove(&uid).unwrap();
+                        app.sent_notifs.insert(uid, sent);
+                    } else {
+                        let app_id = app_id.unwrap();
+                        let is_first = !app.waiting_for_app.contains_key(&app_id);
+                        app.waiting_for_app.entry(app_id.clone()).or_default().push(uid);
+                        if is_first {
+                            request_app_attributes(app, &app_id).await?;
+                        }
+                    }
+                } else if let Some(sent) = app.sent_notifs.get_mut(&uid) {
+                    apply_attributes(sent, &resp.attribute_list);
+                    let event = app.make_event("modified", uid, app.sent_notifs.get(&uid).unwrap());
+                    app.broadcast(event);
+                }
             }
         }
+        Ok(CommandID::GetAppAttributes) => {
+            if let Ok((_, resp)) = GetAppAttributesResponse::parse(&value) {
+                let display_name = resp.attribute_list.iter()
+                    .find(|a| a.id == AppAttributeID::DisplayName)
+                    .and_then(|a| a.value.clone())
+                    .unwrap_or_else(|| resp.app_identifier.clone());
+                let app_id = resp.app_identifier;
+                app.app_names.insert(app_id.clone(), display_name);
+                if let Some(uids) = app.waiting_for_app.remove(&app_id) {
+                    for uid in uids {
+                        let event = app.make_event("added", uid, app.pending_notifs.get(&uid).unwrap());
+                        app.broadcast(event);
+                        let sent = app.pending_notifs.remove(&uid).unwrap();
+                        app.sent_notifs.insert(uid, sent);
+                    }
+                }
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -166,6 +224,7 @@ async fn handle_ns(app: &mut AppGlobals, value: Vec<u8>) -> Result<(), btleplug:
             app.broadcast(NotifEvent {
                 event: "removed",
                 uid,
+                app: None,
                 title: None,
                 body: None,
                 category: None,
@@ -212,6 +271,8 @@ async fn watch_device(
         peripheral: peripheral.clone(),
         received_notifs: HashMap::new(),
         pending_notifs: HashMap::new(),
+        waiting_for_app: HashMap::new(),
+        app_names: HashMap::new(),
         sent_notifs: HashMap::new(),
         ns_char: ns_char.clone(),
         cp_char,
@@ -335,6 +396,8 @@ async fn inner_main(
         &adapters[0]
     };
     println!("using adapter {}", central.adapter_info().await?);
+    central.start_scan(ScanFilter::default()).await?;
+    println!("scanning for devices...");
 
     let mut tasks = tokio::task::JoinSet::new();
     let mut disconnect_txs: HashMap<btleplug::platform::PeripheralId, oneshot::Sender<()>> =
@@ -348,7 +411,16 @@ async fn inner_main(
                 match event {
                     CentralEvent::DeviceConnected(id) => {
                         let peripheral = central.peripheral(&id).await?;
-                        peripheral.discover_services().await?;
+                        // BlueZ fires DeviceConnected before GATT service resolution
+                        // completes (ServicesResolved D-Bus property). Poll until
+                        // services appear or we give up.
+                        for _ in 0..20 {
+                            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                            peripheral.discover_services().await?;
+                            if !peripheral.services().is_empty() {
+                                break;
+                            }
+                        }
                         if peripheral
                             .services()
                             .iter()

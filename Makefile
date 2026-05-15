@@ -4,10 +4,18 @@ SYSUNIT  = /etc/systemd/system
 USRUNIT  = $(HOME)/.config/systemd/user
 RUNAS   := $(shell whoami)
 
-.PHONY: build install-daemon install-client install enable uninstall
+.PHONY: build dist install-daemon install-client install enable uninstall
 
 build:
 	cargo build --release
+
+dist: build
+	mkdir -p dist
+	strip -o dist/iosd target/release/iosd
+	strip -o dist/ios-client target/release/ios-client
+	cp iosd.service ios-client.service install.sh dist/
+	chmod +x dist/install.sh
+	@echo "dist/ ready — copy to server and run: ./install.sh"
 
 install-daemon: build
 	sudo install -Dm755 target/release/iosd $(BINDIR)/iosd
