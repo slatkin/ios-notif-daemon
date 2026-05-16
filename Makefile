@@ -1,7 +1,8 @@
-PREFIX  ?= /usr/local
-BINDIR   = $(PREFIX)/bin
-SYSUNIT  = /etc/systemd/system
-USRUNIT  = $(HOME)/.config/systemd/user
+PREFIX      ?= /usr/local
+BINDIR       = $(PREFIX)/bin
+USER_BINDIR ?= $(HOME)/.local/bin
+SYSUNIT      = /etc/systemd/system
+USRUNIT      = $(HOME)/.config/systemd/user
 RUNAS   := $(shell whoami)
 
 .PHONY: build dist install-daemon install-client install enable uninstall
@@ -25,7 +26,7 @@ install-daemon: build
 	sudo systemctl daemon-reload
 
 install-client: build
-	install -Dm755 target/release/ios-client $(BINDIR)/ios-client
+	install -Dm755 target/release/ios-client $(USER_BINDIR)/ios-client
 	mkdir -p $(USRUNIT)
 	install -Dm644 ios-client.service $(USRUNIT)/ios-client.service
 	systemctl --user daemon-reload
@@ -40,6 +41,6 @@ uninstall:
 	-sudo systemctl disable --now iosd
 	-systemctl --user disable --now ios-client
 	sudo rm -f $(BINDIR)/iosd $(SYSUNIT)/iosd.service
-	rm -f $(BINDIR)/ios-client $(USRUNIT)/ios-client.service
+	rm -f $(USER_BINDIR)/ios-client $(USRUNIT)/ios-client.service
 	sudo systemctl daemon-reload
 	systemctl --user daemon-reload
