@@ -371,6 +371,27 @@ fn advertise_mdns(port: u16) -> Result<ServiceDaemon, Box<dyn Error>> {
     Ok(mdns)
 }
 
+async fn reconnect_loop(
+    peripheral: Peripheral,
+    mut quit_rx: watch::Receiver<()>,
+    mut cancel_rx: oneshot::Receiver<()>,
+) -> Result<(), btleplug::Error> {
+    loop {
+        tokio::select! {
+            _ = quit_rx.changed() => break,
+            _ = &mut cancel_rx => break,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
+                println!("attempting reconnect to {}", peripheral.address());
+                match peripheral.connect().await {
+                    Ok(()) => break, // DeviceConnected event will fire and take over
+                    Err(e) => eprintln!("reconnect failed: {e}"),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn inner_main(
     mut quit_rx: watch::Receiver<()>,
     broadcast_tx: broadcast::Sender<String>,
@@ -402,6 +423,10 @@ async fn inner_main(
     let mut tasks = tokio::task::JoinSet::new();
     let mut disconnect_txs: HashMap<btleplug::platform::PeripheralId, oneshot::Sender<()>> =
         HashMap::new();
+    let mut ancs_peripherals: HashMap<btleplug::platform::PeripheralId, Peripheral> =
+        HashMap::new();
+    let mut reconnect_cancel_txs: HashMap<btleplug::platform::PeripheralId, oneshot::Sender<()>> =
+        HashMap::new();
 
     let mut events = central.events().await?;
     loop {
@@ -410,6 +435,9 @@ async fn inner_main(
             Some(event) = events.next() => {
                 match event {
                     CentralEvent::DeviceConnected(id) => {
+                        if let Some(tx) = reconnect_cancel_txs.remove(&id) {
+                            let _ = tx.send(());
+                        }
                         let peripheral = central.peripheral(&id).await?;
                         // BlueZ fires DeviceConnected before GATT service resolution
                         // completes (ServicesResolved D-Bus property). Poll until
@@ -427,6 +455,7 @@ async fn inner_main(
                             .any(|s| s.uuid == ancs::APPLE_NOTIFICATION_CENTER_SERVICE_UUID)
                         {
                             println!("ANCS device connected: {}", peripheral.address());
+                            ancs_peripherals.insert(id.clone(), peripheral.clone());
                             let (disconnect_tx, disconnect_rx) = oneshot::channel();
                             disconnect_txs.insert(id, disconnect_tx);
                             tasks.spawn(watch_device(
@@ -440,6 +469,12 @@ async fn inner_main(
                     CentralEvent::DeviceDisconnected(id) => {
                         if let Some(tx) = disconnect_txs.remove(&id) {
                             let _ = tx.send(());
+                        }
+                        if let Some(peripheral) = ancs_peripherals.get(&id).cloned() {
+                            println!("ANCS device disconnected, will retry reconnect every 30s");
+                            let (cancel_tx, cancel_rx) = oneshot::channel();
+                            reconnect_cancel_txs.insert(id, cancel_tx);
+                            tasks.spawn(reconnect_loop(peripheral, quit_rx.clone(), cancel_rx));
                         }
                     }
                     _ => {}
