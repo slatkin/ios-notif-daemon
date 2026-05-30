@@ -7,13 +7,13 @@ use ancs::attributes::NotificationAttribute;
 use ancs::characteristics::control_point::*;
 use ancs::characteristics::data_source::*;
 use ancs::characteristics::notification_source::Notification as GattNotification;
-use bluer::{AdapterEvent, Address, Device, DeviceEvent, DeviceProperty, Session};
+use bluer::{AdapterEvent, Device, DeviceEvent, DeviceProperty, Session};
 use bluer::gatt::remote::Characteristic;
 use bluer::gatt::{WriteOp, remote::CharacteristicWriteRequest};
 use futures::{pin_mut, StreamExt};
 use mdns_sd::{ServiceDaemon, ServiceInfo};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::error::Error;
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use tokio::io::AsyncWriteExt;
@@ -289,6 +289,9 @@ async fn watch_device(
     let ns_notify = ns_char.notify().await?;
     pin_mut!(ns_notify);
 
+    let dev_events = device.events().await?;
+    pin_mut!(dev_events);
+
     let mut app = AppGlobals {
         cp_char,
         received_notifs: HashMap::new(),
@@ -305,6 +308,10 @@ async fn watch_device(
         loop {
             tokio::select! {
                 _ = quit_rx.changed() => break,
+                Some(DeviceEvent::PropertyChanged(DeviceProperty::Connected(false))) = dev_events.next() => break,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(3)) => {
+                    if !device.is_connected().await.unwrap_or(false) { break }
+                }
                 v = ns_notify.next() => {
                     let Some(v) = v else { break };
                     if let Err(e) = handle_ns(&mut app, v).await {
@@ -324,6 +331,10 @@ async fn watch_device(
         loop {
             tokio::select! {
                 _ = quit_rx.changed() => break,
+                Some(DeviceEvent::PropertyChanged(DeviceProperty::Connected(false))) = dev_events.next() => break,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(3)) => {
+                    if !device.is_connected().await.unwrap_or(false) { break }
+                }
                 v = ns_notify.next() => {
                     let Some(v) = v else { break };
                     if let Err(e) = handle_ns(&mut app, v).await {
@@ -507,21 +518,38 @@ async fn inner_main(
     adapter.set_powered(true).await?;
     println!("using adapter {} ({})", adapter.name(), adapter.address().await?);
 
-    let discover = adapter.discover_devices_with_changes().await?;
-    pin_mut!(discover);
-    println!("scanning for devices...");
+    // Advertise with ANCS solicitation so iOS sees us and auto-connects.
+    // No discoverable flag — that disrupts connections.
+    let mut solicit_uuids = std::collections::BTreeSet::new();
+    solicit_uuids.insert(ancs::APPLE_NOTIFICATION_CENTER_SERVICE_UUID);
+    let adv = bluer::adv::Advertisement {
+        advertisement_type: bluer::adv::Type::Peripheral,
+        solicit_uuids,
+        local_name: Some("iosd".to_string()),
+        ..Default::default()
+    };
+    let _adv_handle = adapter.advertise(adv).await?;
+    println!("advertising ANCS solicitation for iOS auto-connect");
 
-    let mut managed: HashSet<Address> = HashSet::new();
+    // Load already-known devices without starting active discovery.
+    // Active scanning + advertising simultaneously disrupts BLE connections.
+    let known = adapter.device_addresses().await?;
+    println!("monitoring {} known device(s)", known.len());
+    for addr in known {
+        let device = adapter.device(addr)?;
+        tokio::spawn(manage_device(device, quit_rx.clone(), broadcast_tx.clone(), phone_connected.clone()));
+    }
 
+    // Watch for new devices that connect to us (iOS responding to our advertisement).
+    let events = adapter.events().await?;
+    pin_mut!(events);
     loop {
         tokio::select! {
             _ = quit_rx.changed() => break,
-            Some(event) = discover.next() => {
+            Some(event) = events.next() => {
                 if let AdapterEvent::DeviceAdded(addr) = event {
-                    if managed.insert(addr) {
-                        let device = adapter.device(addr)?;
-                        tokio::spawn(manage_device(device, quit_rx.clone(), broadcast_tx.clone(), phone_connected.clone()));
-                    }
+                    let device = adapter.device(addr)?;
+                    tokio::spawn(manage_device(device, quit_rx.clone(), broadcast_tx.clone(), phone_connected.clone()));
                 }
             }
         }
