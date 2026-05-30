@@ -17,8 +17,8 @@ build:
 dist: build
 	mkdir -p dist
 	strip -o dist/iosd target/release/iosd
-	strip -o dist/ios-client target/release/ios-client
-	cp iosd.service ios-client.service install.sh dist/
+	strip -o dist/iosc target/release/iosc
+	cp iosd.service iosc.service install.sh dist/
 	chmod +x dist/install.sh
 	@echo "dist/ ready — copy to server and run: ./install.sh"
 
@@ -30,16 +30,16 @@ install-daemon: build
 	sudo systemctl daemon-reload
 
 install-client: build
-	install -Dm755 target/release/ios-client $(USER_BINDIR)/ios-client
+	sudo install -Dm755 target/release/iosc $(BINDIR)/iosc
 	mkdir -p $(USRUNIT)
-	install -Dm644 ios-client.service $(USRUNIT)/ios-client.service
+	install -Dm644 iosc.service $(USRUNIT)/iosc.service
 	systemctl --user daemon-reload
 
 install: install-daemon install-client
 
 enable:
 	sudo systemctl enable --now iosd
-	systemctl --user enable --now ios-client
+	systemctl --user enable --now iosc
 
 deploy: build
 	scp target/release/iosd $(HOST):/tmp/iosd.new
@@ -51,8 +51,8 @@ deploy: build
 
 uninstall:
 	-sudo systemctl disable --now iosd
-	-systemctl --user disable --now ios-client
+	-systemctl --user disable --now iosc
 	sudo rm -f $(BINDIR)/iosd $(SYSUNIT)/iosd.service
-	rm -f $(USER_BINDIR)/ios-client $(USRUNIT)/ios-client.service
+	rm -f $(USER_BINDIR)/iosc $(USRUNIT)/iosc.service
 	sudo systemctl daemon-reload
 	systemctl --user daemon-reload

@@ -8,14 +8,14 @@ use ancs::characteristics::control_point::*;
 use ancs::characteristics::data_source::*;
 use ancs::characteristics::notification_source::Notification as GattNotification;
 use bluer::{AdapterEvent, Address, Device, DeviceEvent, DeviceProperty, Session};
-use bluer::adv::Advertisement;
 use bluer::gatt::remote::Characteristic;
 use bluer::gatt::{WriteOp, remote::CharacteristicWriteRequest};
 use futures::{pin_mut, StreamExt};
 use mdns_sd::{ServiceDaemon, ServiceInfo};
 use serde::Serialize;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, watch};
@@ -242,15 +242,24 @@ async fn handle_ns(app: &mut AppGlobals, value: Vec<u8>) -> Result<(), bluer::Er
 }
 
 async fn find_ancs_chars(device: &Device) -> Option<(Characteristic, Option<Characteristic>, Option<Characteristic>)> {
-    let services = device.services().await.ok()?;
+    let addr = device.address();
+    let services = match tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        device.services(),
+    ).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => { eprintln!("{addr}: services() error: {e}"); return None; }
+        Err(_) => { eprintln!("{addr}: timed out waiting for service resolution"); return None; }
+    };
     for service in &services {
-        if service.uuid().await.ok()? == ancs::APPLE_NOTIFICATION_CENTER_SERVICE_UUID {
+        let Ok(uuid) = service.uuid().await else { continue };
+        if uuid == ancs::APPLE_NOTIFICATION_CENTER_SERVICE_UUID {
             let chars = service.characteristics().await.ok()?;
             let mut ns = None;
             let mut cp = None;
             let mut ds = None;
             for c in chars {
-                let uuid = c.uuid().await.ok()?;
+                let Ok(uuid) = c.uuid().await else { continue };
                 if uuid == ancs::characteristics::notification_source::NOTIFICATION_SOURCE_UUID {
                     ns = Some(c);
                 } else if uuid == ancs::characteristics::control_point::CONTROL_POINT_UUID {
@@ -333,6 +342,7 @@ async fn manage_device(
     device: Device,
     mut quit_rx: watch::Receiver<()>,
     broadcast_tx: broadcast::Sender<String>,
+    phone_connected: Arc<AtomicBool>,
 ) {
     let addr = device.address();
 
@@ -349,8 +359,10 @@ async fn manage_device(
         if find_ancs_chars(&device).await.is_some() {
             is_ancs_device = true;
             println!("ANCS device: {addr}");
+            phone_connected.store(true, Ordering::Relaxed);
             let _ = broadcast_tx.send(format!(r#"{{"event":"phone-connected","address":"{addr}"}}"#));
             watch_device(device.clone(), quit_rx.clone(), broadcast_tx.clone()).await.ok();
+            phone_connected.store(false, Ordering::Relaxed);
             let _ = broadcast_tx.send(format!(r#"{{"event":"phone-disconnected","address":"{addr}"}}"#));
             println!("ANCS device disconnected: {addr}");
         }
@@ -368,13 +380,16 @@ async fn manage_device(
                     }
                 }
             }
-            Some(evt) = device_events.next() => {
+            result = device_events.next() => {
+                let Some(evt) = result else { break };
                 if let DeviceEvent::PropertyChanged(DeviceProperty::Connected(true)) = evt {
                     if find_ancs_chars(&device).await.is_some() {
                         is_ancs_device = true;
                         println!("ANCS device connected: {addr}");
+                        phone_connected.store(true, Ordering::Relaxed);
                         let _ = broadcast_tx.send(format!(r#"{{"event":"phone-connected","address":"{addr}"}}"#));
                         watch_device(device.clone(), quit_rx.clone(), broadcast_tx.clone()).await.ok();
+                        phone_connected.store(false, Ordering::Relaxed);
                         let _ = broadcast_tx.send(format!(r#"{{"event":"phone-disconnected","address":"{addr}"}}"#));
                         println!("ANCS device disconnected: {addr}");
                     }
@@ -384,22 +399,42 @@ async fn manage_device(
     }
 }
 
-async fn handle_client(mut stream: TcpStream, mut rx: broadcast::Receiver<String>, broadcast_tx: broadcast::Sender<String>) {
+async fn handle_client(stream: TcpStream, mut rx: broadcast::Receiver<String>, broadcast_tx: broadcast::Sender<String>, phone_connected: Arc<AtomicBool>) {
     let addr = stream.peer_addr().map(|a| a.to_string()).unwrap_or_default();
     println!("client connected: {addr}");
+    let (mut read_half, mut write_half) = stream.into_split();
+    // Send initial state directly to this client.
+    let self_msg = format!("{}\n", format!(r#"{{"event":"client-connected","addr":"{addr}"}}"#));
+    let _ = write_half.write_all(self_msg.as_bytes()).await;
+    if phone_connected.load(Ordering::Relaxed) {
+        let _ = write_half.write_all(b"{\"event\":\"phone-connected\"}\n").await;
+    }
+    // Broadcast so all other connected clients are notified too.
     let _ = broadcast_tx.send(format!(r#"{{"event":"client-connected","addr":"{addr}"}}"#));
+    let mut eof_buf = [0u8; 1];
     loop {
-        match rx.recv().await {
-            Ok(msg) => {
-                let line = msg + "\n";
-                if stream.write_all(line.as_bytes()).await.is_err() {
-                    break;
+        tokio::select! {
+            // Detect client disconnect via EOF on the read side.
+            result = read_half.peek(&mut eof_buf) => {
+                match result {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {} // data from client (unexpected but harmless)
                 }
             }
-            Err(broadcast::error::RecvError::Lagged(n)) => {
-                eprintln!("client {addr} lagged {n} messages");
+            event = rx.recv() => {
+                match event {
+                    Ok(msg) => {
+                        let line = msg + "\n";
+                        if write_half.write_all(line.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        eprintln!("client {addr} lagged {n} messages");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
             }
-            Err(broadcast::error::RecvError::Closed) => break,
         }
     }
     let _ = broadcast_tx.send(format!(r#"{{"event":"client-disconnected","addr":"{addr}"}}"#));
@@ -410,12 +445,13 @@ async fn run_tcp_server(
     listener: TcpListener,
     broadcast_tx: broadcast::Sender<String>,
     mut quit_rx: watch::Receiver<()>,
+    phone_connected: Arc<AtomicBool>,
 ) {
     loop {
         tokio::select! {
             _ = quit_rx.changed() => break,
             Ok((stream, _)) = listener.accept() => {
-                tokio::spawn(handle_client(stream, broadcast_tx.subscribe(), broadcast_tx.clone()));
+                tokio::spawn(handle_client(stream, broadcast_tx.subscribe(), broadcast_tx.clone(), phone_connected.clone()));
             }
         }
     }
@@ -455,6 +491,7 @@ async fn inner_main(
     mut quit_rx: watch::Receiver<()>,
     broadcast_tx: broadcast::Sender<String>,
     adapter_name: Option<String>,
+    phone_connected: Arc<AtomicBool>,
 ) -> Result<(), Box<dyn Error>> {
     let session = Session::new().await?;
 
@@ -470,19 +507,6 @@ async fn inner_main(
     adapter.set_powered(true).await?;
     println!("using adapter {} ({})", adapter.name(), adapter.address().await?);
 
-    // Advertise ANCS service UUID so iOS auto-connects when it sees us
-    let mut service_uuids = BTreeSet::new();
-    service_uuids.insert(ancs::APPLE_NOTIFICATION_CENTER_SERVICE_UUID);
-    let adv = Advertisement {
-        advertisement_type: bluer::adv::Type::Peripheral,
-        service_uuids,
-        discoverable: Some(true),
-        local_name: Some("iosd".to_string()),
-        ..Default::default()
-    };
-    let _adv_handle = adapter.advertise(adv).await?;
-    println!("advertising ANCS service UUID for iOS auto-connect");
-
     let discover = adapter.discover_devices_with_changes().await?;
     pin_mut!(discover);
     println!("scanning for devices...");
@@ -496,7 +520,7 @@ async fn inner_main(
                 if let AdapterEvent::DeviceAdded(addr) = event {
                     if managed.insert(addr) {
                         let device = adapter.device(addr)?;
-                        tokio::spawn(manage_device(device, quit_rx.clone(), broadcast_tx.clone()));
+                        tokio::spawn(manage_device(device, quit_rx.clone(), broadcast_tx.clone(), phone_connected.clone()));
                     }
                 }
             }
@@ -533,8 +557,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let _mdns = advertise_mdns(port)?;
 
     let (broadcast_tx, _) = broadcast::channel::<String>(64);
+    let phone_connected = Arc::new(AtomicBool::new(false));
 
-    tokio::spawn(run_tcp_server(listener, broadcast_tx.clone(), quit_rx.clone()));
+    tokio::spawn(run_tcp_server(listener, broadcast_tx.clone(), quit_rx.clone(), phone_connected.clone()));
 
     let quit_tx_ctrlc = quit_tx.clone();
     tokio::spawn(async move {
@@ -543,5 +568,5 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let _ = quit_tx_ctrlc.send(());
     });
 
-    inner_main(quit_rx, broadcast_tx, adapter_name).await
+    inner_main(quit_rx, broadcast_tx, adapter_name, phone_connected).await
 }

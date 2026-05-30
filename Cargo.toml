@@ -10,7 +10,7 @@ name = "iosd"
 path = "src/main.rs"
 
 [[bin]]
-name = "ios-client"
+name = "iosc"
 path = "src/bin/client.rs"
 
 [dependencies]

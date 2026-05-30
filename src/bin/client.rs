@@ -15,7 +15,7 @@ fn load_blacklist() -> HashSet<String> {
             let home = std::env::var("HOME").unwrap_or_default();
             std::path::PathBuf::from(home).join(".config")
         })
-        .join("ios-client/blacklist");
+        .join("iosc/blacklist");
 
     match std::fs::read_to_string(&path) {
         Ok(contents) => contents
@@ -32,6 +32,7 @@ fn load_blacklist() -> HashSet<String> {
 struct NotifEvent {
     event: String,
     #[allow(dead_code)]
+    #[serde(default)]
     uid: u32,
     app: Option<String>,
     title: Option<String>,
@@ -85,6 +86,18 @@ async fn run_connection(addr: &str, port: u16) -> Result<(), Box<dyn std::error:
     Err("connection closed".into())
 }
 
+fn notify(app: &str, title: &str, body: &str) {
+    let mut cmd = std::process::Command::new("notify-send");
+    cmd.arg("--app-name").arg(app);
+    cmd.arg("--").arg(title);
+    if !body.is_empty() {
+        cmd.arg(body);
+    }
+    if let Err(e) = cmd.spawn() {
+        eprintln!("notify-send failed: {e}");
+    }
+}
+
 async fn handle_event(event: NotifEvent, blacklist: &HashSet<String>) {
     match event.event.as_str() {
         "added" | "modified" => {
@@ -115,6 +128,10 @@ async fn handle_event(event: NotifEvent, blacklist: &HashSet<String>) {
             }
         }
         "removed" => {}
+        "phone-connected" => notify("iOS", "Phone connected", ""),
+        "phone-disconnected" => notify("iOS", "Phone disconnected", ""),
+        "client-connected" => notify("iosd", "iPhone notifications linked", ""),
+        "client-disconnected" => {}
         other => eprintln!("unknown event type: {other}"),
     }
 }

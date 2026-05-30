@@ -17,11 +17,11 @@ install_daemon() {
 }
 
 install_client() {
-    install -Dm755 "$SCRIPT_DIR/ios-client" "$BINDIR/ios-client"
+    install -Dm755 "$SCRIPT_DIR/iosc" "$BINDIR/iosc"
     mkdir -p "$USRUNIT"
-    install -Dm644 "$SCRIPT_DIR/ios-client.service" "$USRUNIT/ios-client.service"
+    install -Dm644 "$SCRIPT_DIR/iosc.service" "$USRUNIT/iosc.service"
     systemctl --user daemon-reload
-    echo "client installed — to start: systemctl --user enable --now ios-client"
+    echo "client installed — to start: systemctl --user enable --now iosc"
 }
 
 case "${1:-daemon}" in
