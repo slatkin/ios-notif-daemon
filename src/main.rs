@@ -363,47 +363,36 @@ async fn manage_device(
     };
     pin_mut!(device_events);
 
-    let mut is_ancs_device = false;
-
-    // Handle already-connected state at startup
-    if device.is_connected().await.unwrap_or(false) {
-        if find_ancs_chars(&device).await.is_some() {
-            is_ancs_device = true;
-            println!("ANCS device: {addr}");
+    async fn try_start_ancs(
+        device: &Device,
+        quit_rx: watch::Receiver<()>,
+        broadcast_tx: broadcast::Sender<String>,
+        phone_connected: &Arc<AtomicBool>,
+    ) {
+        let addr = device.address();
+        if !device.is_connected().await.unwrap_or(false) {
+            return;
+        }
+        if find_ancs_chars(device).await.is_some() {
+            println!("ANCS device connected: {addr}");
             phone_connected.store(true, Ordering::Relaxed);
             let _ = broadcast_tx.send(format!(r#"{{"event":"phone-connected","address":"{addr}"}}"#));
-            watch_device(device.clone(), quit_rx.clone(), broadcast_tx.clone()).await.ok();
+            watch_device(device.clone(), quit_rx, broadcast_tx.clone()).await.ok();
             phone_connected.store(false, Ordering::Relaxed);
             let _ = broadcast_tx.send(format!(r#"{{"event":"phone-disconnected","address":"{addr}"}}"#));
             println!("ANCS device disconnected: {addr}");
         }
     }
 
+    try_start_ancs(&device, quit_rx.clone(), broadcast_tx.clone(), &phone_connected).await;
+
     loop {
         tokio::select! {
             _ = quit_rx.changed() => break,
-            _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
-                if is_ancs_device && !device.is_connected().await.unwrap_or(true) {
-                    println!("attempting reconnect to {addr}");
-                    match device.connect().await {
-                        Ok(()) => {}
-                        Err(e) => eprintln!("reconnect to {addr} failed: {e}"),
-                    }
-                }
-            }
             result = device_events.next() => {
                 let Some(evt) = result else { break };
                 if let DeviceEvent::PropertyChanged(DeviceProperty::Connected(true)) = evt {
-                    if find_ancs_chars(&device).await.is_some() {
-                        is_ancs_device = true;
-                        println!("ANCS device connected: {addr}");
-                        phone_connected.store(true, Ordering::Relaxed);
-                        let _ = broadcast_tx.send(format!(r#"{{"event":"phone-connected","address":"{addr}"}}"#));
-                        watch_device(device.clone(), quit_rx.clone(), broadcast_tx.clone()).await.ok();
-                        phone_connected.store(false, Ordering::Relaxed);
-                        let _ = broadcast_tx.send(format!(r#"{{"event":"phone-disconnected","address":"{addr}"}}"#));
-                        println!("ANCS device disconnected: {addr}");
-                    }
+                    try_start_ancs(&device, quit_rx.clone(), broadcast_tx.clone(), &phone_connected).await;
                 }
             }
         }
@@ -518,21 +507,6 @@ async fn inner_main(
     adapter.set_powered(true).await?;
     println!("using adapter {} ({})", adapter.name(), adapter.address().await?);
 
-    // Advertise with ANCS solicitation so iOS sees us and auto-connects.
-    // No discoverable flag — that disrupts connections.
-    let mut solicit_uuids = std::collections::BTreeSet::new();
-    solicit_uuids.insert(ancs::APPLE_NOTIFICATION_CENTER_SERVICE_UUID);
-    let adv = bluer::adv::Advertisement {
-        advertisement_type: bluer::adv::Type::Peripheral,
-        solicit_uuids,
-        local_name: Some("iosd".to_string()),
-        ..Default::default()
-    };
-    let _adv_handle = adapter.advertise(adv).await?;
-    println!("advertising ANCS solicitation for iOS auto-connect");
-
-    // Load already-known devices without starting active discovery.
-    // Active scanning + advertising simultaneously disrupts BLE connections.
     let known = adapter.device_addresses().await?;
     println!("monitoring {} known device(s)", known.len());
     for addr in known {
@@ -540,7 +514,6 @@ async fn inner_main(
         tokio::spawn(manage_device(device, quit_rx.clone(), broadcast_tx.clone(), phone_connected.clone()));
     }
 
-    // Watch for new devices that connect to us (iOS responding to our advertisement).
     let events = adapter.events().await?;
     pin_mut!(events);
     loop {
