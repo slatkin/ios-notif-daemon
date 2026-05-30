@@ -7,16 +7,18 @@ use ancs::attributes::NotificationAttribute;
 use ancs::characteristics::control_point::*;
 use ancs::characteristics::data_source::*;
 use ancs::characteristics::notification_source::Notification as GattNotification;
-use btleplug::api::{Central, CentralEvent, Characteristic, Manager as _, Peripheral as _, ScanFilter, WriteType};
-use btleplug::platform::{Manager, Peripheral};
-use futures::stream::StreamExt;
+use bluer::{AdapterEvent, Address, Device, DeviceEvent, DeviceProperty, Session};
+use bluer::adv::Advertisement;
+use bluer::gatt::remote::Characteristic;
+use bluer::gatt::{WriteOp, remote::CharacteristicWriteRequest};
+use futures::{pin_mut, StreamExt};
 use mdns_sd::{ServiceDaemon, ServiceInfo};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, oneshot, watch};
+use tokio::sync::{broadcast, watch};
 
 #[derive(Serialize)]
 struct NotifEvent {
@@ -65,15 +67,12 @@ struct PendingNotif {
 }
 
 struct AppGlobals {
-    peripheral: Peripheral,
+    cp_char: Option<Characteristic>,
     received_notifs: HashMap<u32, GattNotification>,
     pending_notifs: HashMap<u32, PendingNotif>,
     waiting_for_app: HashMap<String, Vec<u32>>,
     app_names: HashMap<String, String>,
     sent_notifs: HashMap<u32, PendingNotif>,
-    ns_char: Characteristic,
-    cp_char: Option<Characteristic>,
-    ds_char: Option<Characteristic>,
     broadcast_tx: broadcast::Sender<String>,
 }
 
@@ -102,7 +101,14 @@ impl AppGlobals {
     }
 }
 
-async fn request_attributes(app: &mut AppGlobals, uid: u32) -> Result<(), btleplug::Error> {
+static WRITE_WITH_RESPONSE: CharacteristicWriteRequest = CharacteristicWriteRequest {
+    offset: 0,
+    op_type: WriteOp::Request,
+    prepare_authorize: false,
+    _non_exhaustive: (),
+};
+
+async fn request_attributes(app: &mut AppGlobals, uid: u32) -> Result<(), bluer::Error> {
     let req = GetNotificationAttributesRequest {
         command_id: CommandID::GetNotificationAttributes,
         notification_uid: uid,
@@ -113,21 +119,17 @@ async fn request_attributes(app: &mut AppGlobals, uid: u32) -> Result<(), btlepl
         ],
     };
     let out: Vec<u8> = req.into();
-    app.peripheral
-        .write(app.cp_char.as_ref().unwrap(), &out, WriteType::WithResponse)
-        .await
+    app.cp_char.as_ref().unwrap().write_ext(&out, &WRITE_WITH_RESPONSE).await
 }
 
-async fn request_app_attributes(app: &mut AppGlobals, app_id: &str) -> Result<(), btleplug::Error> {
+async fn request_app_attributes(app: &mut AppGlobals, app_id: &str) -> Result<(), bluer::Error> {
     let req = GetAppAttributesRequest {
         command_id: CommandID::GetAppAttributes,
         app_identifier: app_id.to_string(),
         attribute_ids: vec![AppAttributeID::DisplayName],
     };
     let out: Vec<u8> = req.into();
-    app.peripheral
-        .write(app.cp_char.as_ref().unwrap(), &out, WriteType::WithResponse)
-        .await
+    app.cp_char.as_ref().unwrap().write_ext(&out, &WRITE_WITH_RESPONSE).await
 }
 
 fn apply_attributes(notif: &mut PendingNotif, attrs: &[NotificationAttribute]) {
@@ -141,7 +143,7 @@ fn apply_attributes(notif: &mut PendingNotif, attrs: &[NotificationAttribute]) {
     }
 }
 
-async fn handle_ds(app: &mut AppGlobals, value: Vec<u8>) -> Result<(), btleplug::Error> {
+async fn handle_ds(app: &mut AppGlobals, value: Vec<u8>) -> Result<(), bluer::Error> {
     let Some(&cmd_byte) = value.first() else {
         return Ok(());
     };
@@ -198,7 +200,7 @@ async fn handle_ds(app: &mut AppGlobals, value: Vec<u8>) -> Result<(), btleplug:
     Ok(())
 }
 
-async fn handle_ns(app: &mut AppGlobals, value: Vec<u8>) -> Result<(), btleplug::Error> {
+async fn handle_ns(app: &mut AppGlobals, value: Vec<u8>) -> Result<(), bluer::Error> {
     let Ok((_, recv)) = GattNotification::parse(&value) else {
         eprintln!("couldn't parse NS message");
         return Ok(());
@@ -239,76 +241,153 @@ async fn handle_ns(app: &mut AppGlobals, value: Vec<u8>) -> Result<(), btleplug:
     Ok(())
 }
 
-async fn watch_device(
-    peripheral: Peripheral,
-    mut quit_rx: watch::Receiver<()>,
-    mut disconnect_rx: oneshot::Receiver<()>,
-    broadcast_tx: broadcast::Sender<String>,
-) -> Result<(), btleplug::Error> {
-    let chars = peripheral.characteristics();
-    let ns_char = chars
-        .iter()
-        .find(|c| c.uuid == ancs::characteristics::notification_source::NOTIFICATION_SOURCE_UUID)
-        .unwrap()
-        .clone();
-    let cp_char = chars
-        .iter()
-        .find(|c| c.uuid == ancs::characteristics::control_point::CONTROL_POINT_UUID)
-        .cloned();
-    let ds_char = chars
-        .iter()
-        .find(|c| c.uuid == ancs::characteristics::data_source::DATA_SOURCE_UUID)
-        .cloned();
-
-    println!("subscribing to ANCS on {}", peripheral.address());
-    peripheral.subscribe(&ns_char).await?;
-    if let Some(ref ds) = ds_char {
-        peripheral.subscribe(ds).await?;
+async fn find_ancs_chars(device: &Device) -> Option<(Characteristic, Option<Characteristic>, Option<Characteristic>)> {
+    let services = device.services().await.ok()?;
+    for service in &services {
+        if service.uuid().await.ok()? == ancs::APPLE_NOTIFICATION_CENTER_SERVICE_UUID {
+            let chars = service.characteristics().await.ok()?;
+            let mut ns = None;
+            let mut cp = None;
+            let mut ds = None;
+            for c in chars {
+                let uuid = c.uuid().await.ok()?;
+                if uuid == ancs::characteristics::notification_source::NOTIFICATION_SOURCE_UUID {
+                    ns = Some(c);
+                } else if uuid == ancs::characteristics::control_point::CONTROL_POINT_UUID {
+                    cp = Some(c);
+                } else if uuid == ancs::characteristics::data_source::DATA_SOURCE_UUID {
+                    ds = Some(c);
+                }
+            }
+            if ns.is_some() {
+                return Some((ns.unwrap(), cp, ds));
+            }
+        }
     }
+    None
+}
 
-    let mut stream = peripheral.notifications().await?;
+async fn watch_device(
+    device: Device,
+    mut quit_rx: watch::Receiver<()>,
+    broadcast_tx: broadcast::Sender<String>,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let Some((ns_char, cp_char, ds_char)) = find_ancs_chars(&device).await else {
+        return Ok(());
+    };
+
+    println!("subscribing to ANCS on {}", device.address());
+    let ns_notify = ns_char.notify().await?;
+    pin_mut!(ns_notify);
+
     let mut app = AppGlobals {
-        peripheral: peripheral.clone(),
+        cp_char,
         received_notifs: HashMap::new(),
         pending_notifs: HashMap::new(),
         waiting_for_app: HashMap::new(),
         app_names: HashMap::new(),
         sent_notifs: HashMap::new(),
-        ns_char: ns_char.clone(),
-        cp_char,
-        ds_char: ds_char.clone(),
         broadcast_tx,
     };
 
-    loop {
-        tokio::select! {
-            _ = quit_rx.changed() => break,
-            _ = &mut disconnect_rx => break,
-            Some(data) = stream.next() => {
-                let result = if data.uuid == ancs::characteristics::notification_source::NOTIFICATION_SOURCE_UUID {
-                    handle_ns(&mut app, data.value).await
-                } else if data.uuid == ancs::characteristics::data_source::DATA_SOURCE_UUID {
-                    handle_ds(&mut app, data.value).await
-                } else {
-                    Ok(())
-                };
-                if let Err(e) = result {
-                    eprintln!("ANCS error: {e}");
+    if let Some(ref ds) = ds_char {
+        let ds_notify = ds.notify().await?;
+        pin_mut!(ds_notify);
+        loop {
+            tokio::select! {
+                _ = quit_rx.changed() => break,
+                v = ns_notify.next() => {
+                    let Some(v) = v else { break };
+                    if let Err(e) = handle_ns(&mut app, v).await {
+                        eprintln!("NS error: {e}");
+                        break;
+                    }
+                }
+                v = ds_notify.next() => {
+                    let Some(v) = v else { break };
+                    if let Err(e) = handle_ds(&mut app, v).await {
+                        eprintln!("DS error: {e}");
+                    }
+                }
+            }
+        }
+    } else {
+        loop {
+            tokio::select! {
+                _ = quit_rx.changed() => break,
+                v = ns_notify.next() => {
+                    let Some(v) = v else { break };
+                    if let Err(e) = handle_ns(&mut app, v).await {
+                        eprintln!("NS error: {e}");
+                        break;
+                    }
                 }
             }
         }
     }
 
-    if let Some(ref ds) = app.ds_char {
-        let _ = app.peripheral.unsubscribe(ds).await;
-    }
-    let _ = app.peripheral.unsubscribe(&app.ns_char).await;
     Ok(())
 }
 
-async fn handle_client(mut stream: TcpStream, mut rx: broadcast::Receiver<String>) {
+async fn manage_device(
+    device: Device,
+    mut quit_rx: watch::Receiver<()>,
+    broadcast_tx: broadcast::Sender<String>,
+) {
+    let addr = device.address();
+
+    let device_events = match device.events().await {
+        Ok(e) => e,
+        Err(e) => { eprintln!("{addr} events error: {e}"); return; }
+    };
+    pin_mut!(device_events);
+
+    let mut is_ancs_device = false;
+
+    // Handle already-connected state at startup
+    if device.is_connected().await.unwrap_or(false) {
+        if find_ancs_chars(&device).await.is_some() {
+            is_ancs_device = true;
+            println!("ANCS device: {addr}");
+            let _ = broadcast_tx.send(format!(r#"{{"event":"phone-connected","address":"{addr}"}}"#));
+            watch_device(device.clone(), quit_rx.clone(), broadcast_tx.clone()).await.ok();
+            let _ = broadcast_tx.send(format!(r#"{{"event":"phone-disconnected","address":"{addr}"}}"#));
+            println!("ANCS device disconnected: {addr}");
+        }
+    }
+
+    loop {
+        tokio::select! {
+            _ = quit_rx.changed() => break,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
+                if is_ancs_device && !device.is_connected().await.unwrap_or(true) {
+                    println!("attempting reconnect to {addr}");
+                    match device.connect().await {
+                        Ok(()) => {}
+                        Err(e) => eprintln!("reconnect to {addr} failed: {e}"),
+                    }
+                }
+            }
+            Some(evt) = device_events.next() => {
+                if let DeviceEvent::PropertyChanged(DeviceProperty::Connected(true)) = evt {
+                    if find_ancs_chars(&device).await.is_some() {
+                        is_ancs_device = true;
+                        println!("ANCS device connected: {addr}");
+                        let _ = broadcast_tx.send(format!(r#"{{"event":"phone-connected","address":"{addr}"}}"#));
+                        watch_device(device.clone(), quit_rx.clone(), broadcast_tx.clone()).await.ok();
+                        let _ = broadcast_tx.send(format!(r#"{{"event":"phone-disconnected","address":"{addr}"}}"#));
+                        println!("ANCS device disconnected: {addr}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn handle_client(mut stream: TcpStream, mut rx: broadcast::Receiver<String>, broadcast_tx: broadcast::Sender<String>) {
     let addr = stream.peer_addr().map(|a| a.to_string()).unwrap_or_default();
     println!("client connected: {addr}");
+    let _ = broadcast_tx.send(format!(r#"{{"event":"client-connected","addr":"{addr}"}}"#));
     loop {
         match rx.recv().await {
             Ok(msg) => {
@@ -323,6 +402,7 @@ async fn handle_client(mut stream: TcpStream, mut rx: broadcast::Receiver<String
             Err(broadcast::error::RecvError::Closed) => break,
         }
     }
+    let _ = broadcast_tx.send(format!(r#"{{"event":"client-disconnected","addr":"{addr}"}}"#));
     println!("client disconnected: {addr}");
 }
 
@@ -335,7 +415,7 @@ async fn run_tcp_server(
         tokio::select! {
             _ = quit_rx.changed() => break,
             Ok((stream, _)) = listener.accept() => {
-                tokio::spawn(handle_client(stream, broadcast_tx.subscribe()));
+                tokio::spawn(handle_client(stream, broadcast_tx.subscribe(), broadcast_tx.clone()));
             }
         }
     }
@@ -371,123 +451,58 @@ fn advertise_mdns(port: u16) -> Result<ServiceDaemon, Box<dyn Error>> {
     Ok(mdns)
 }
 
-async fn reconnect_loop(
-    peripheral: Peripheral,
-    mut quit_rx: watch::Receiver<()>,
-    mut cancel_rx: oneshot::Receiver<()>,
-) -> Result<(), btleplug::Error> {
-    loop {
-        tokio::select! {
-            _ = quit_rx.changed() => break,
-            _ = &mut cancel_rx => break,
-            _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
-                println!("attempting reconnect to {}", peripheral.address());
-                match peripheral.connect().await {
-                    Ok(()) => break, // DeviceConnected event will fire and take over
-                    Err(e) => eprintln!("reconnect failed: {e}"),
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 async fn inner_main(
     mut quit_rx: watch::Receiver<()>,
     broadcast_tx: broadcast::Sender<String>,
     adapter_name: Option<String>,
 ) -> Result<(), Box<dyn Error>> {
-    let manager = Manager::new().await?;
-    let adapters = manager.adapters().await?;
-    if adapters.is_empty() {
-        eprintln!("no Bluetooth adapters found");
-        return Ok(());
-    }
+    let session = Session::new().await?;
 
-    let central = if let Some(ref name) = adapter_name {
-        let mut found = None;
-        for adapter in &adapters {
-            if adapter.adapter_info().await?.starts_with(name.as_str()) {
-                found = Some(adapter);
-                break;
-            }
-        }
-        found.ok_or_else(|| format!("adapter '{name}' not found"))?
+    let adapter = if let Some(ref name) = adapter_name {
+        let names = session.adapter_names().await?;
+        let found = names.into_iter().find(|n| n.starts_with(name.as_str()))
+            .ok_or_else(|| format!("adapter '{name}' not found"))?;
+        session.adapter(&found)?
     } else {
-        &adapters[0]
+        session.default_adapter().await?
     };
-    println!("using adapter {}", central.adapter_info().await?);
-    central.start_scan(ScanFilter::default()).await?;
+
+    adapter.set_powered(true).await?;
+    println!("using adapter {} ({})", adapter.name(), adapter.address().await?);
+
+    // Advertise ANCS service UUID so iOS auto-connects when it sees us
+    let mut service_uuids = BTreeSet::new();
+    service_uuids.insert(ancs::APPLE_NOTIFICATION_CENTER_SERVICE_UUID);
+    let adv = Advertisement {
+        advertisement_type: bluer::adv::Type::Peripheral,
+        service_uuids,
+        discoverable: Some(true),
+        local_name: Some("iosd".to_string()),
+        ..Default::default()
+    };
+    let _adv_handle = adapter.advertise(adv).await?;
+    println!("advertising ANCS service UUID for iOS auto-connect");
+
+    let discover = adapter.discover_devices_with_changes().await?;
+    pin_mut!(discover);
     println!("scanning for devices...");
 
-    let mut tasks = tokio::task::JoinSet::new();
-    let mut disconnect_txs: HashMap<btleplug::platform::PeripheralId, oneshot::Sender<()>> =
-        HashMap::new();
-    let mut ancs_peripherals: HashMap<btleplug::platform::PeripheralId, Peripheral> =
-        HashMap::new();
-    let mut reconnect_cancel_txs: HashMap<btleplug::platform::PeripheralId, oneshot::Sender<()>> =
-        HashMap::new();
+    let mut managed: HashSet<Address> = HashSet::new();
 
-    let mut events = central.events().await?;
     loop {
         tokio::select! {
             _ = quit_rx.changed() => break,
-            Some(event) = events.next() => {
-                match event {
-                    CentralEvent::DeviceConnected(id) => {
-                        if let Some(tx) = reconnect_cancel_txs.remove(&id) {
-                            let _ = tx.send(());
-                        }
-                        let peripheral = central.peripheral(&id).await?;
-                        // BlueZ fires DeviceConnected before GATT service resolution
-                        // completes (ServicesResolved D-Bus property). Poll until
-                        // services appear or we give up.
-                        for _ in 0..20 {
-                            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                            peripheral.discover_services().await?;
-                            if !peripheral.services().is_empty() {
-                                break;
-                            }
-                        }
-                        if peripheral
-                            .services()
-                            .iter()
-                            .any(|s| s.uuid == ancs::APPLE_NOTIFICATION_CENTER_SERVICE_UUID)
-                        {
-                            println!("ANCS device connected: {}", peripheral.address());
-                            ancs_peripherals.insert(id.clone(), peripheral.clone());
-                            let (disconnect_tx, disconnect_rx) = oneshot::channel();
-                            disconnect_txs.insert(id, disconnect_tx);
-                            tasks.spawn(watch_device(
-                                peripheral,
-                                quit_rx.clone(),
-                                disconnect_rx,
-                                broadcast_tx.clone(),
-                            ));
-                        }
+            Some(event) = discover.next() => {
+                if let AdapterEvent::DeviceAdded(addr) = event {
+                    if managed.insert(addr) {
+                        let device = adapter.device(addr)?;
+                        tokio::spawn(manage_device(device, quit_rx.clone(), broadcast_tx.clone()));
                     }
-                    CentralEvent::DeviceDisconnected(id) => {
-                        if let Some(tx) = disconnect_txs.remove(&id) {
-                            let _ = tx.send(());
-                        }
-                        if let Some(peripheral) = ancs_peripherals.get(&id).cloned() {
-                            println!("ANCS device disconnected, will retry reconnect every 30s");
-                            let (cancel_tx, cancel_rx) = oneshot::channel();
-                            reconnect_cancel_txs.insert(id, cancel_tx);
-                            tasks.spawn(reconnect_loop(peripheral, quit_rx.clone(), cancel_rx));
-                        }
-                    }
-                    _ => {}
                 }
             }
         }
     }
 
-    while let Some(res) = tasks.join_next().await {
-        if let Err(e) = res {
-            eprintln!("device task error: {e}");
-        }
-    }
     Ok(())
 }
 

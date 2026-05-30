@@ -15,7 +15,7 @@ path = "src/bin/client.rs"
 
 [dependencies]
 ancs = { git = "https://github.com/impiaaa/ancs.git", rev = "72cdc0e" }
-btleplug = "0.11.7"
+bluer = { version = "0.17.4", features = ["full"] }
 futures = "0.3.31"
 mdns-sd = "0.13"
 serde = { version = "1", features = ["derive"] }

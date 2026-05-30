@@ -5,7 +5,11 @@ SYSUNIT      = /etc/systemd/system
 USRUNIT      = $(HOME)/.config/systemd/user
 RUNAS   := $(shell whoami)
 
-.PHONY: build dist install-daemon install-client install enable uninstall
+HOST        ?= slatkin@pve.local
+REMOTE_BIN   = /usr/local/bin/iosd
+SERVICE      = iosd
+
+.PHONY: build dist install-daemon install-client install enable uninstall deploy
 
 build:
 	cargo build --release
@@ -36,6 +40,14 @@ install: install-daemon install-client
 enable:
 	sudo systemctl enable --now iosd
 	systemctl --user enable --now ios-client
+
+deploy: build
+	scp target/release/iosd $(HOST):/tmp/iosd.new
+	ssh $(HOST) "sudo mv /tmp/iosd.new $(REMOTE_BIN) && sudo chmod 755 $(REMOTE_BIN)"
+	ssh $(HOST) "sudo systemctl restart $(SERVICE)"
+	@sleep 2
+	ssh $(HOST) "systemctl is-active $(SERVICE) && systemctl status $(SERVICE) --no-pager -l"
+	@echo "Deploy complete. Go eat your stew."
 
 uninstall:
 	-sudo systemctl disable --now iosd
