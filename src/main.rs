@@ -7,7 +7,7 @@ use ancs::attributes::NotificationAttribute;
 use ancs::characteristics::control_point::*;
 use ancs::characteristics::data_source::*;
 use ancs::characteristics::notification_source::Notification as GattNotification;
-use bluer::{Adapter, AdapterEvent, Address, Device, DeviceEvent, DeviceProperty, Session};
+use bluer::{AdapterEvent, Address, Device, DeviceEvent, DeviceProperty, Session};
 use bluer::gatt::remote::Characteristic;
 use bluer::gatt::{WriteOp, remote::CharacteristicWriteRequest};
 use futures::{pin_mut, StreamExt};
@@ -69,30 +69,6 @@ fn rand_f64() -> f64 {
     x = x.wrapping_mul(0xff51afd7ed558ccd);
     x ^= x >> 33;
     (x as f64) / (u64::MAX as f64)
-}
-
-// ── Discovery lifecycle guard ─────────────────────────────────────────
-
-/// RAII guard that ensures BLE discovery is stopped when dropped.
-/// Wraps the stream returned by `adapter.discover_devices()`.
-struct DiscoveryGuard {
-    _stream: futures::stream::BoxStream<'static, AdapterEvent>,
-}
-
-impl DiscoveryGuard {
-    /// Start discovery on the adapter. The returned guard stops discovery on drop.
-    async fn start(adapter: &Adapter) -> Result<Self, bluer::Error> {
-        println!("starting BLE discovery");
-        let stream = adapter.discover_devices().await?;
-        Ok(Self { _stream: Box::pin(stream) })
-    }
-}
-
-impl Drop for DiscoveryGuard {
-    fn drop(&mut self) {
-        // Stream is dropped here, which signals BlueZ to stop discovery.
-        println!("stopping BLE discovery");
-    }
 }
 
 // ── Notif event types ────────────────────────────────────────────────
@@ -345,8 +321,8 @@ async fn find_ancs_chars(device: &Device) -> Option<(Characteristic, Option<Char
                     ds = Some(c);
                 }
             }
-            if ns.is_some() {
-                return Some((ns.unwrap(), cp, ds));
+            if let Some(ns_char) = ns {
+                return Some((ns_char, cp, ds));
             }
         }
     }
@@ -428,11 +404,9 @@ async fn watch_device(
 
 async fn manage_device(
     device: Device,
-    adapter: Adapter,
     mut quit_rx: watch::Receiver<()>,
     broadcast_tx: broadcast::Sender<String>,
     phone_connected: Arc<AtomicBool>,
-    phone_addr: Option<Address>,
 ) {
     let addr = device.address();
     let mut backoff = Backoff::new();
@@ -473,7 +447,7 @@ async fn manage_device(
                     backoff.reset();
                 } else {
                     // Device is disconnected — enter reconnection loop
-                    reconnect_loop(&device, &adapter, &mut quit_rx, &broadcast_tx, &phone_connected, &mut backoff, phone_addr).await;
+                    reconnect_loop(&device, &mut quit_rx, &broadcast_tx, &phone_connected, &mut backoff).await;
                     // After reconnection, re-create device events stream for the new connection
                     if let Ok(new_events) = device.events().await {
                         device_events = Box::pin(new_events);
@@ -507,16 +481,15 @@ async fn try_start_ancs_if_connected(
     }
 }
 
-/// Reconnection loop: discovery → filter → connect → watch_device → repeat.
-/// Exits cleanly when `quit_rx` is cancelled or when an auth error stops retries.
+/// Reconnection loop: connect → watch_device → repeat.
+/// Retries indefinitely with exponential backoff.
+/// Exits only on shutdown (`quit_rx` cancelled) or auth error.
 async fn reconnect_loop(
     device: &Device,
-    adapter: &Adapter,
     quit_rx: &mut watch::Receiver<()>,
     broadcast_tx: &broadcast::Sender<String>,
     phone_connected: &Arc<AtomicBool>,
     backoff: &mut Backoff,
-    phone_addr: Option<Address>,
 ) {
     let addr = device.address();
     let mut attempt = 0u32;
@@ -542,30 +515,14 @@ async fn reconnect_loop(
             return;
         }
 
-        // Start discovery (RAII guard ensures it stops on drop)
-        let _guard = match DiscoveryGuard::start(adapter).await {
-            Ok(g) => g,
-            Err(e) => {
-                eprintln!("reconnect: failed to start discovery: {e}");
-                continue;
-            }
-        };
-
-        // Wait for our target device to appear in discovery
-        let discovered = wait_for_device(adapter, addr, phone_addr, quit_rx).await;
-        let Some(target_device) = discovered else {
-            // quit_rx fired or discovery timed out
-            return;
-        };
-
-        // Attempt connection with timeout
+        // Attempt connection with timeout — no discovery needed for known/bonded devices
         eprintln!("reconnect: attempting connect to {addr}");
-        match tokio::time::timeout(Duration::from_secs(15), target_device.connect()).await {
+        match tokio::time::timeout(Duration::from_secs(15), device.connect()).await {
             Ok(Ok(())) => {
                 println!("reconnect: connected to {addr}");
                 backoff.reset();
                 // Start ANCS subscription (blocks until disconnect)
-                try_start_ancs_if_connected(&target_device, quit_rx, broadcast_tx, phone_connected).await;
+                try_start_ancs_if_connected(device, quit_rx, broadcast_tx, phone_connected).await;
                 return; // Successfully reconnected and disconnected, exit reconnect loop
             }
             Ok(Err(e)) => {
@@ -584,67 +541,15 @@ async fn reconnect_loop(
                 // Apply backoff and retry
             }
         }
-        // _guard is dropped here, stopping discovery before next attempt
-    }
-}
-
-/// Wait for a specific device address to appear in adapter discovery events.
-/// Returns the Device handle if found, or None if quit_rx fires.
-async fn wait_for_device(
-    adapter: &Adapter,
-    target_addr: Address,
-    phone_addr: Option<Address>,
-    quit_rx: &mut watch::Receiver<()>,
-) -> Option<Device> {
-    // If a specific phone address is configured, only look for that address
-    let filter_addr = phone_addr.or(Some(target_addr));
-
-    let events = match adapter.events().await {
-        Ok(e) => e,
-        Err(e) => {
-            eprintln!("reconnect: failed to get adapter events: {e}");
-            return None;
-        }
-    };
-    pin_mut!(events);
-
-    // Wait up to 30 seconds for the device to appear in discovery
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            eprintln!("reconnect: device {target_addr} not found in discovery within 30s");
-            return None;
-        }
-
-        tokio::select! {
-            _ = quit_rx.changed() => return None,
-            event = tokio::time::timeout(remaining, events.next()) => {
-                match event {
-                    Ok(Some(AdapterEvent::DeviceAdded(dev_addr))) => {
-                        if Some(dev_addr) == filter_addr {
-                            println!("reconnect: device {dev_addr} found in discovery");
-                            return adapter.device(dev_addr).ok();
-                        }
-                    }
-                    Ok(Some(_)) => {} // Other adapter events, ignore
-                    Ok(None) => return None, // Stream ended
-                    Err(_) => {
-                        eprintln!("reconnect: device {target_addr} not found in discovery within 30s");
-                        return None;
-                    }
-                }
-            }
-        }
     }
 }
 
 /// Check if an error string indicates an authentication/rejection failure.
 fn is_auth_error(err: &str) -> bool {
-    err.contains("Rejected")
-        || err.contains("Authentication")
-        || err.contains("auth")
-        || err.contains(" pairing")
+    err.contains("org.bluez.Error.Rejected")
+        || err.contains("org.bluez.Error.AuthenticationRejected")
+        || err.contains("org.bluez.Error.AuthenticationFailed")
+        || err.contains("org.bluez.Error.AuthenticationTimeout")
 }
 
 async fn handle_client(stream: TcpStream, mut rx: broadcast::Receiver<String>, broadcast_tx: broadcast::Sender<String>, phone_connected: Arc<AtomicBool>) {
@@ -652,7 +557,7 @@ async fn handle_client(stream: TcpStream, mut rx: broadcast::Receiver<String>, b
     println!("client connected: {addr}");
     let (mut read_half, mut write_half) = stream.into_split();
     // Send initial state directly to this client.
-    let self_msg = format!("{}\n", format!(r#"{{"event":"client-connected","addr":"{addr}"}}"#));
+    let self_msg = format!("{{\"event\":\"client-connected\",\"addr\":\"{addr}\"}}\n");
     let _ = write_half.write_all(self_msg.as_bytes()).await;
     if phone_connected.load(Ordering::Relaxed) {
         let _ = write_half.write_all(b"{\"event\":\"phone-connected\"}\n").await;
@@ -759,8 +664,14 @@ async fn inner_main(
     let known = adapter.device_addresses().await?;
     println!("monitoring {} known device(s)", known.len());
     for addr in known {
+        // When --phone is set, only manage devices matching that address
+        if let Some(target) = phone_addr {
+            if addr != target {
+                continue;
+            }
+        }
         let device = adapter.device(addr)?;
-        tokio::spawn(manage_device(device, adapter.clone(), quit_rx.clone(), broadcast_tx.clone(), phone_connected.clone(), phone_addr));
+        tokio::spawn(manage_device(device, quit_rx.clone(), broadcast_tx.clone(), phone_connected.clone()));
     }
 
     let events = adapter.events().await?;
@@ -770,8 +681,14 @@ async fn inner_main(
             _ = quit_rx.changed() => break,
             Some(event) = events.next() => {
                 if let AdapterEvent::DeviceAdded(addr) = event {
+                    // When --phone is set, only manage devices matching that address
+                    if let Some(target) = phone_addr {
+                        if addr != target {
+                            continue;
+                        }
+                    }
                     let device = adapter.device(addr)?;
-                    tokio::spawn(manage_device(device, adapter.clone(), quit_rx.clone(), broadcast_tx.clone(), phone_connected.clone(), phone_addr));
+                    tokio::spawn(manage_device(device, quit_rx.clone(), broadcast_tx.clone(), phone_connected.clone()));
                 }
             }
         }
